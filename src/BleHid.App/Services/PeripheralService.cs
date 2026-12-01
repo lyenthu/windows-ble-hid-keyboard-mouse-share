@@ -125,6 +125,10 @@ public sealed class PeripheralService : INotifyPropertyChanged
             _poll.Start();
             RefreshCounters();
             await RefreshHostsAsync();
+            // Auto-capture: start the capture session immediately (armed early so it survives
+            // until a host subscribes). Input stays local until a host is selected, and the
+            // auto-reconnect logic in BleHidPeripheral returns to it automatically.
+            await StartCaptureAsync(armEarly: true);
         }
         catch (Exception ex)
         {

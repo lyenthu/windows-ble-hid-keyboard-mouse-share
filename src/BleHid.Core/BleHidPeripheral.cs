@@ -36,6 +36,9 @@ public sealed class BleHidPeripheral : IAsyncDisposable
     private string? _selectedHostId;
     private bool _localOnly;
     private bool _warnedMissingHost;
+    // Auto-reconnect: remember the host we were driving before a disconnect so we can
+    // return to it automatically once it comes back, instead of requiring a manual switch.
+    private string? _reconnectTargetId;
     private bool _everAdvertised;
     private TaskCompletionSource<bool>? _advertisingStarted;
     private GattServiceProvider? _provider;
@@ -457,11 +460,47 @@ public sealed class BleHidPeripheral : IAsyncDisposable
     private void OnConnectionStatusChanged(BluetoothLEDevice sender, object args)
     {
         Log?.Invoke($"[link] connection status -> {sender.ConnectionStatus}");
+
+        if (sender.ConnectionStatus == BluetoothConnectionStatus.Connected)
+        {
+            // Auto-reconnect: if this device was the target we were driving before it dropped,
+            // switch back to it automatically now that it has returned.
+            if (_reconnectTargetId is not null &&
+                string.Equals(sender.DeviceId, _reconnectTargetId, StringComparison.OrdinalIgnoreCase))
+            {
+                var hosts = Hosts();
+                var index = -1;
+                for (var i = 0; i < hosts.Count; i++)
+                    if (string.Equals(hosts[i].DeviceId, _reconnectTargetId, StringComparison.OrdinalIgnoreCase)) { index = i; break; }
+                if (index >= 0)
+                {
+                    _localOnly = false;
+                    _selectedHostId = _reconnectTargetId;
+                    _reconnectTargetId = null;
+                    _warnedMissingHost = false;
+                    TargetChanged?.Invoke();
+                    Log?.Invoke($"[host] auto-reconnected -> {_selectedHostId}");
+                }
+                else
+                {
+                    _reconnectTargetId = null;
+                }
+            }
+            return;
+        }
+
         if (sender.ConnectionStatus != BluetoothConnectionStatus.Disconnected) return;
 
         // The host owns its lock state and can change it while we are not attached, so a
         // reconnect starts from the default rather than carrying a stale belief forward.
         _lockState.Forget(sender.DeviceId);
+
+        // Remember what we were driving so the auto-reconnect can return to it.
+        if (!_localOnly && _selectedHostId is not null &&
+            string.Equals(sender.DeviceId, _selectedHostId, StringComparison.OrdinalIgnoreCase))
+        {
+            _reconnectTargetId = _selectedHostId;
+        }
 
         ReturnLocalIfTargetUnavailable(
             _hostDevices
@@ -698,6 +737,8 @@ public sealed class BleHidPeripheral : IAsyncDisposable
         _localOnly = true;
         _selectedHostId = null;
         _warnedMissingHost = false;
+        // Explicitly choosing this PC cancels any pending auto-reconnect.
+        _reconnectTargetId = null;
         TargetChanged?.Invoke();
         return LocalDisplay;
     }
@@ -717,6 +758,8 @@ public sealed class BleHidPeripheral : IAsyncDisposable
         _localOnly = false;
         _selectedHostId = hosts[index].DeviceId;
         _warnedMissingHost = false;
+        // The user chose a host explicitly; an explicit choice supersedes any pending auto-reconnect.
+        _reconnectTargetId = null;
         TargetChanged?.Invoke();
         return true;
     }
